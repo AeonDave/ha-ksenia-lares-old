@@ -2,10 +2,11 @@
 
 Kept free of Home Assistant imports so unit tests can run without HA.
 """
+
 from __future__ import annotations
 
-from dataclasses import dataclass
 import re
+from dataclasses import dataclass
 from xml.etree import ElementTree
 
 _SHUTTER_NAME = re.compile(
@@ -99,3 +100,13 @@ def _child_text(node: ElementTree.Element, tag: str) -> str:
     if child is None or child.text is None:
         return ""
     return child.text.strip()
+
+
+def output_kind(name: str) -> str:
+    """Never expose a motor winding or a technical relay as a light."""
+    label = " ".join(name.upper().split())
+    if not label or label in {"NOT USED", "NON USATO"} or label.startswith("TAPP "):
+        return "skip"
+    if label.startswith(("RISC.", "RISC ", "RONZATORE ")):
+        return "technical"
+    return "light"

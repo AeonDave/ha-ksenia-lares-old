@@ -1,7 +1,7 @@
-"""On/off lights for Lares digital outputs, including shutter pulse channels."""
+"""Lights only. Motor channels are controlled by cover entities."""
+
 from __future__ import annotations
 
-import asyncio
 import logging
 from typing import Any
 
@@ -12,9 +12,9 @@ from homeassistant.helpers.entity import DeviceInfo
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
 
-from .const import OUTPUT_CONTROL, OUTPUT_OFF_VALUE, OUTPUT_ON, OUTPUT_ON_VALUE
+from .const import OUTPUT_CONTROL, OUTPUT_ON
 from .coordinator import LaresOutputsCoordinator
-from .outputs import OutputStatus, is_shutter_output_name
+from .outputs import OutputStatus, output_kind
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -28,34 +28,32 @@ async def async_setup_entry(
     entities = [
         LaresOutput(
             coordinator=runtime.coordinator,
-            client=runtime.client,
             pin=runtime.pin,
             name=name,
             idx=str(index),
             device_info=runtime.device_info,
         )
         for index, name in runtime.descriptions.items()
+        if output_kind(name) == "light" and index not in runtime.technical
     ]
     _LOGGER.info("Setting up %s Lares light entities", len(entities))
     async_add_entities(entities)
 
 
 class LaresOutput(CoordinatorEntity[LaresOutputsCoordinator], LightEntity):
-    _attr_supported_color_modes = {ColorMode.ONOFF}
+    _attr_supported_color_modes = frozenset({ColorMode.ONOFF})
     _attr_color_mode = ColorMode.ONOFF
     _attr_has_entity_name = False
 
     def __init__(
         self,
         coordinator: LaresOutputsCoordinator,
-        client,
         pin: str,
         name: str,
         idx: str,
         device_info: dict[str, Any],
     ) -> None:
         super().__init__(coordinator, context=idx)
-        self._client = client
         self._pin = pin
         self._idx = idx
         self._attr_name = name
@@ -67,9 +65,7 @@ class LaresOutput(CoordinatorEntity[LaresOutputsCoordinator], LightEntity):
             model=device_info.get("model"),
             sw_version=device_info.get("sw_version"),
         )
-        self._attr_icon = (
-            "mdi:window-shutter" if is_shutter_output_name(name) else "mdi:lightbulb"
-        )
+        self._attr_icon = "mdi:lightbulb"
 
     def _row(self) -> OutputStatus | None:
         try:
@@ -89,12 +85,8 @@ class LaresOutput(CoordinatorEntity[LaresOutputsCoordinator], LightEntity):
         row = self._row()
         return bool(row and row.remote_control == OUTPUT_CONTROL)
 
-    async def async_turn_on(self) -> None:
-        await self._client.command_output(self._pin, self._idx, OUTPUT_ON_VALUE)
-        await asyncio.sleep(1)
-        await self.coordinator.async_request_refresh()
+    async def async_turn_on(self, **kwargs: Any) -> None:
+        await self.coordinator.set_output(self._pin, int(self._idx), True)
 
-    async def async_turn_off(self) -> None:
-        await self._client.command_output(self._pin, self._idx, OUTPUT_OFF_VALUE)
-        await asyncio.sleep(1)
-        await self.coordinator.async_request_refresh()
+    async def async_turn_off(self, **kwargs: Any) -> None:
+        await self.coordinator.set_output(self._pin, int(self._idx), False)

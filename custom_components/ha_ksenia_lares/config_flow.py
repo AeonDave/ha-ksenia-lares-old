@@ -9,7 +9,9 @@ from .const import DOMAIN
 
 _LOGGER = logging.getLogger(__name__)
 
-STEP_USER_DATA_SCHEMA = vol.Schema({"host": str, "port": int, "username": str, "password": str})
+STEP_USER_DATA_SCHEMA = vol.Schema(
+    {"host": str, "port": int, "username": str, "password": str}
+)
 
 
 async def validate_input(data):
@@ -26,7 +28,9 @@ class KseniaConfigFlow(ConfigFlow, domain=DOMAIN):
     async def async_step_user(self, user_input=None):
 
         if user_input is None:
-            return self.async_show_form(step_id="user", data_schema=STEP_USER_DATA_SCHEMA)
+            return self.async_show_form(
+                step_id="user", data_schema=STEP_USER_DATA_SCHEMA
+            )
 
         errors = {}
 
@@ -36,8 +40,8 @@ class KseniaConfigFlow(ConfigFlow, domain=DOMAIN):
             errors["base"] = "cannot_connect"
         except InvalidAuth:
             errors["base"] = "invalid_auth"
-        except Exception as ex:  # pylint: disable=broad-except
-            _LOGGER.exception(f"Unexpected exception {ex}")
+        except Exception:  # pylint: disable=broad-except
+            _LOGGER.exception("Unexpected exception validating the panel")
             errors["base"] = "unknown"
         else:
             # Abort in case the host was already configured before.

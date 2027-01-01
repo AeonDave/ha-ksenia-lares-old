@@ -1,19 +1,30 @@
 """Shutter covers built from TAPP SU / TAPP GIU pulse output pairs."""
+
 from __future__ import annotations
 
 import asyncio
 import logging
+from datetime import timedelta
+from time import monotonic
 from typing import Any
 
-from homeassistant.components.cover import CoverDeviceClass, CoverEntity, CoverEntityFeature
+from homeassistant.components.cover import (
+    CoverDeviceClass,
+    CoverEntity,
+    CoverEntityFeature,
+)
 from homeassistant.config_entries import ConfigEntry
-from homeassistant.core import HomeAssistant
+from homeassistant.core import HomeAssistant, callback
+from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers.entity import DeviceInfo
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
+from homeassistant.helpers.event import async_track_time_interval
+from homeassistant.helpers.restore_state import RestoreEntity
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
 
 from .const import OUTPUT_CONTROL, OUTPUT_OFF_VALUE, OUTPUT_ON, OUTPUT_ON_VALUE
 from .coordinator import LaresOutputsCoordinator
+from .motion import Travel
 from .outputs import OutputStatus, ShutterPair, pair_shutters
 
 _LOGGER = logging.getLogger(__name__)
@@ -29,7 +40,7 @@ async def async_setup_entry(
     entities = [
         LaresShutter(
             coordinator=runtime.coordinator,
-            client=runtime.client,
+            settings=runtime.shutters.get(pair.unique_id, {}),
             pin=runtime.pin,
             pair=pair,
             device_info=runtime.device_info,
@@ -40,7 +51,9 @@ async def async_setup_entry(
     async_add_entities(entities)
 
 
-class LaresShutter(CoordinatorEntity[LaresOutputsCoordinator], CoverEntity):
+class LaresShutter(
+    CoordinatorEntity[LaresOutputsCoordinator], CoverEntity, RestoreEntity
+):
     _attr_device_class = CoverDeviceClass.SHUTTER
     _attr_supported_features = (
         CoverEntityFeature.OPEN | CoverEntityFeature.CLOSE | CoverEntityFeature.STOP
@@ -50,13 +63,19 @@ class LaresShutter(CoordinatorEntity[LaresOutputsCoordinator], CoverEntity):
     def __init__(
         self,
         coordinator: LaresOutputsCoordinator,
-        client,
+        settings,
         pin: str,
         pair: ShutterPair,
         device_info: dict[str, Any],
     ) -> None:
         super().__init__(coordinator, context=pair.unique_id)
-        self._client = client
+        self._invert = settings.get("invert", False)
+        self._last_request: bool | None = None
+        self._travel = Travel(
+            settings.get("up_seconds", 0), settings.get("down_seconds", 0)
+        )
+        self._cancel_tick = None
+        self._lock = asyncio.Lock()
         self._pin = pin
         self._pair = pair
         self._attr_name = pair.name.title()
@@ -90,33 +109,136 @@ class LaresShutter(CoordinatorEntity[LaresOutputsCoordinator], CoverEntity):
     def available(self) -> bool:
         return self.coordinator.last_update_success and self._both_remote()
 
+    _attr_assumed_state = True
+
+    async def async_added_to_hass(self):
+        await super().async_added_to_hass()
+        previous = await self.async_get_last_state()
+        if previous and previous.state in ("open", "closed"):
+            position = previous.attributes.get("current_position")
+            if isinstance(position, (int, float)) and 0 <= position <= 100:
+                self._travel.position = position
+            elif previous.attributes.get("position_source") == "last_request":
+                self._last_request = previous.state == "open"
+        self.async_on_remove(self._cancel_timer)
+
+    @property
+    def extra_state_attributes(self):
+        return {
+            "position_source": "estimated"
+            if self._travel.position is not None
+            else ("last_request" if self._last_request is not None else "unknown"),
+            "inverted": self._invert,
+            "timed_travel": bool(self._travel.up_seconds and self._travel.down_seconds),
+        }
+
+    def _output(self, opening: bool) -> int:
+        return self._pair.up_id if opening != self._invert else self._pair.down_id
+
+    def _active(self, opening: bool) -> bool:
+        row = self._row(self._output(opening))
+        return bool(row and row.status == OUTPUT_ON)
+
+    @property
+    def current_cover_position(self) -> int | None:
+        p = self._travel.estimate(monotonic())
+        if p is None:
+            return None
+        return max(1, round(p)) if p > 0 else 0
+
     @property
     def is_closed(self) -> bool | None:
-        # The panel does not report shutter position.
-        return None
+        pos = self.current_cover_position
+        if pos is None:
+            return None if self._last_request is None else not self._last_request
+        return pos == 0
 
     @property
     def is_opening(self) -> bool:
-        row = self._row(self._pair.up_id)
-        return bool(row and row.status == OUTPUT_ON)
+        return self._travel.direction == 1 or self._active(True)
 
     @property
     def is_closing(self) -> bool:
-        row = self._row(self._pair.down_id)
-        return bool(row and row.status == OUTPUT_ON)
+        return self._travel.direction == -1 or self._active(False)
+
+    @callback
+    def _cancel_timer(self):
+        if self._cancel_tick:
+            self._cancel_tick()
+            self._cancel_tick = None
+
+    @callback
+    def _tick(self, now):
+        self._travel.tick(monotonic())
+        if not self._travel.direction:
+            self._cancel_timer()
+        self.async_write_ha_state()
+
+    @callback
+    def _handle_coordinator_update(self):
+        # A wall switch can move the blind without a Home Assistant command.
+        if (
+            not self.available
+            or (
+                self._active(True)
+                and self._travel.direction != 1
+                and self._last_request is not True
+            )
+            or (
+                self._active(False)
+                and self._travel.direction != -1
+                and self._last_request is not False
+            )
+        ):
+            self._cancel_timer()
+            self._travel.invalidate()
+            self._last_request = None
+        super()._handle_coordinator_update()
+
+    async def async_sync_position(self, position: int) -> None:
+        """Synchronize a known physical position without sending a command."""
+        if self._lock.locked() or self.is_opening or self.is_closing:
+            raise HomeAssistantError("Wait until the shutter has stopped")
+        self._last_request = None
+        self._travel.position = position
+        self.async_write_ha_state()
+
+    async def _command(self, opening: bool | None) -> None:
+        async with self._lock:
+            if opening is None:
+                commands = [
+                    (self._pair.up_id, OUTPUT_OFF_VALUE),
+                    (self._pair.down_id, OUTPUT_OFF_VALUE),
+                ]
+            else:
+                commands = [(self._output(opening), OUTPUT_ON_VALUE)]
+            self._cancel_timer()
+            self._last_request = None
+            try:
+                await self.coordinator.send(self._pin, *commands)
+            except (HomeAssistantError, asyncio.CancelledError):
+                self._travel.invalidate()
+                self.async_write_ha_state()
+                raise
+            if opening is None:
+                self._travel.stop(monotonic())
+            else:
+                self._travel.start(opening, monotonic())
+                if not self._travel.direction:
+                    self._last_request = opening
+                else:
+                    self._cancel_tick = async_track_time_interval(
+                        self.hass, self._tick, timedelta(seconds=1)
+                    )
+            self.async_write_ha_state()
+        await asyncio.sleep(0.35)
+        await self.coordinator.async_request_refresh()
 
     async def async_open_cover(self, **kwargs: Any) -> None:
-        await self._client.command_output(self._pin, str(self._pair.up_id), OUTPUT_ON_VALUE)
-        await asyncio.sleep(1)
-        await self.coordinator.async_request_refresh()
+        await self._command(True)
 
     async def async_close_cover(self, **kwargs: Any) -> None:
-        await self._client.command_output(self._pin, str(self._pair.down_id), OUTPUT_ON_VALUE)
-        await asyncio.sleep(1)
-        await self.coordinator.async_request_refresh()
+        await self._command(False)
 
     async def async_stop_cover(self, **kwargs: Any) -> None:
-        await self._client.command_output(self._pin, str(self._pair.up_id), OUTPUT_OFF_VALUE)
-        await self._client.command_output(self._pin, str(self._pair.down_id), OUTPUT_OFF_VALUE)
-        await asyncio.sleep(1)
-        await self.coordinator.async_request_refresh()
+        await self._command(None)

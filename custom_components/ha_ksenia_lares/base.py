@@ -2,12 +2,20 @@ from __future__ import annotations
 
 import logging
 from typing import Any
+from xml.etree import ElementTree
 
 import aiohttp
 from homeassistant.helpers.device_registry import CONNECTION_NETWORK_MAC, format_mac
-from xml.etree import ElementTree
 
-from .const import *
+from .const import (
+    BASIS_INFO,
+    DOMAIN,
+    GENERAL_INFO,
+    GET_COMMAND,
+    MANUFACTURER,
+    OUTPUTS_DESCRIPTION,
+    OUTPUTS_STATUS,
+)
 from .outputs import OutputStatus, parse_outputs_description, parse_outputs_status
 
 _LOGGER = logging.getLogger(__name__)
@@ -18,7 +26,9 @@ _HTTP_TIMEOUT = aiohttp.ClientTimeout(total=10)
 class LaresBase:
     """HTTP client for the Ksenia Lares < v4 XML web server."""
 
-    def __init__(self, data: dict[str, Any], session: aiohttp.ClientSession | None = None) -> None:
+    def __init__(
+        self, data: dict[str, Any], session: aiohttp.ClientSession | None = None
+    ) -> None:
         self._ip: str = data["host"]
         self._port: str = str(data["port"])
         self._schema = "http://"
@@ -69,14 +79,16 @@ class LaresBase:
             "name": general["name"],
             "manufacturer": general["info"] or MANUFACTURER,
             "model": general["name"],
-            "sw_version": f'{general["version"]}.{general["revision"]}.{general["build"]}',
+            "sw_version": f"{general['version']}.{general['revision']}.{general['build']}",
             "lares_version": general["name"].split()[-1],
         }
         if general["mac"]:
             info["connections"] = {(CONNECTION_NETWORK_MAC, format_mac(general["mac"]))}
         return info
 
-    async def _get_versioned_bytes(self, prefix: str, device_info: dict[str, Any]) -> bytes | None:
+    async def _get_versioned_bytes(
+        self, prefix: str, device_info: dict[str, Any]
+    ) -> bytes | None:
         version = device_info.get("lares_version") or ""
         if version:
             payload = await self.get_bytes(f"{prefix}{version}.xml")
@@ -89,7 +101,9 @@ class LaresBase:
             )
         return await self.get_bytes(f"{prefix}.xml")
 
-    async def outputs_descriptions(self, device_info: dict[str, Any]) -> dict[int, str] | None:
+    async def outputs_descriptions(
+        self, device_info: dict[str, Any]
+    ) -> dict[int, str] | None:
         xml = await self._get_versioned_bytes(OUTPUTS_DESCRIPTION, device_info)
         if xml is None:
             return None
@@ -103,7 +117,9 @@ class LaresBase:
             return None
         return descriptions
 
-    async def outputs_status(self, device_info: dict[str, Any]) -> list[OutputStatus] | None:
+    async def outputs_status(
+        self, device_info: dict[str, Any]
+    ) -> list[OutputStatus] | None:
         xml = await self._get_versioned_bytes(OUTPUTS_STATUS, device_info)
         if xml is None:
             return None
@@ -118,9 +134,16 @@ class LaresBase:
         return statuses
 
     async def command_output(self, pin: str, idx: str, value: str) -> bool:
-        path = f"{GET_COMMAND}?cmd=setOutput&pin={pin}&outputId={idx}&outputValue={value}"
+        path = (
+            f"{GET_COMMAND}?cmd=setOutput&pin={pin}&outputId={idx}&outputValue={value}"
+        )
         response = await self.get(path)
-        if response is None:
+        if response is None or response.tag.lower() in {
+            "error",
+            "cmderror",
+            "cmdko",
+            "html",
+        }:
             _LOGGER.error("Output command failed for outputId=%s", idx)
             return False
         return True
@@ -132,7 +155,12 @@ class LaresBase:
         try:
             return ElementTree.fromstring(xml)
         except ElementTree.ParseError as xml_err:
-            _LOGGER.warning("Host %s path %s returned invalid XML: %s", self._host, path.split("?", 1)[0], xml_err)
+            _LOGGER.warning(
+                "Host %s path %s returned invalid XML: %s",
+                self._host,
+                path.split("?", 1)[0],
+                xml_err,
+            )
             return None
 
     async def get_bytes(self, path: str) -> bytes | None:
@@ -140,24 +168,43 @@ class LaresBase:
         safe_path = path.split("?", 1)[0]
         try:
             if self._session is None:
-                async with aiohttp.ClientSession(auth=self._auth, timeout=_HTTP_TIMEOUT) as session:
+                async with aiohttp.ClientSession(
+                    auth=self._auth, timeout=_HTTP_TIMEOUT
+                ) as session:
                     return await self._fetch(session, url, safe_path)
             return await self._fetch(self._session, url, safe_path)
         except aiohttp.ClientResponseError as cre:
-            _LOGGER.warning("Host %s path %s responded with HTTP %s", self._host, safe_path, cre.status)
+            _LOGGER.warning(
+                "Host %s path %s responded with HTTP %s",
+                self._host,
+                safe_path,
+                cre.status,
+            )
         except (aiohttp.ClientError, TimeoutError) as conn_err:
-            _LOGGER.warning("Host %s path %s connection error: %s", self._host, safe_path, conn_err)
+            _LOGGER.warning(
+                "Host %s path %s connection error: %s",
+                self._host,
+                safe_path,
+                type(conn_err).__name__,
+            )
         except ElementTree.ParseError as xml_err:
-            _LOGGER.warning("Host %s path %s returned invalid XML: %s", self._host, safe_path, xml_err)
-        except Exception as ex:  # pylint: disable=broad-except
-            _LOGGER.warning("Host %s path %s: unexpected error: %s", self._host, safe_path, ex)
+            _LOGGER.warning(
+                "Host %s path %s returned invalid XML: %s",
+                self._host,
+                safe_path,
+                xml_err,
+            )
         return None
 
     async def _fetch(
         self, session: aiohttp.ClientSession, url: str, safe_path: str
-    ) -> bytes:
-        async with session.get(url=url, auth=self._auth, timeout=_HTTP_TIMEOUT) as response:
+    ) -> bytes | None:
+        async with session.get(
+            url=url, auth=self._auth, timeout=_HTTP_TIMEOUT, allow_redirects=False
+        ) as response:
             response.raise_for_status()
+            if response.status != 200:
+                return None
             xml = await response.read()
             if b"FileNotFound" in xml[:800]:
                 raise ElementTree.ParseError(f"Lares FileNotFound for {safe_path}")

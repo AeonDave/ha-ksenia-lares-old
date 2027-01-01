@@ -1,14 +1,19 @@
 """Shared poller for Lares digital outputs."""
+
 from __future__ import annotations
 
 import asyncio
-from datetime import timedelta
 import logging
+from datetime import UTC, datetime, timedelta
+from time import monotonic
 
 from homeassistant.core import HomeAssistant
+from homeassistant.exceptions import HomeAssistantError
+from homeassistant.helpers.debounce import Debouncer
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
 
 from .base import LaresBase
+from .const import OUTPUT_OFF_VALUE, OUTPUT_ON_VALUE
 from .outputs import OutputStatus
 
 _LOGGER = logging.getLogger(__name__)
@@ -33,16 +38,48 @@ class LaresOutputsCoordinator(DataUpdateCoordinator[list[OutputStatus]]):
             config_entry=config_entry,
             name="lares_outputs",
             update_interval=SCAN_INTERVAL,
+            request_refresh_debouncer=Debouncer(
+                hass, _LOGGER, cooldown=1, immediate=True
+            ),
         )
+        self.last_success: datetime | None = None
+        self.latency_ms: int | None = None
+        self.errors = 0
+        self.command_errors = 0
         self._client = client
         self._device_info = device_info
 
+    async def set_output(self, pin: str, index: int, on: bool) -> None:
+        await self.send(pin, (index, OUTPUT_ON_VALUE if on else OUTPUT_OFF_VALUE))
+        await asyncio.sleep(0.35)
+        await self.async_request_refresh()
+
+    async def send(self, pin: str, *commands: tuple[int, str]) -> None:
+        """Always try both OFF commands on stop, even if the first fails."""
+        failed = []
+        for output, value in commands:
+            try:
+                ok = await self._client.command_output(pin, str(output), value)
+            except (TimeoutError, OSError):
+                ok = False
+            if not ok:
+                failed.append(output)
+                self.command_errors += 1
+        if failed:
+            self.async_update_listeners()
+            raise HomeAssistantError(f"Lares did not confirm outputs {failed}")
+
     async def _async_update_data(self) -> list[OutputStatus]:
+        start = monotonic()
         try:
             async with asyncio.timeout(DEFAULT_TIMEOUT):
                 data = await self._client.outputs_status(self._device_info)
-        except TimeoutError as err:
-            raise UpdateFailed("Timeout during connection to Lares") from err
+        except (TimeoutError, OSError) as err:
+            self.errors += 1
+            raise UpdateFailed("Lares connection failed") from err
         if not data:
+            self.errors += 1
             raise UpdateFailed("No output status received from Lares")
+        self.last_success = datetime.now(UTC)
+        self.latency_ms = round((monotonic() - start) * 1000)
         return data

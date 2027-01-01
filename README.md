@@ -1,34 +1,73 @@
-# Ksenia Lares pre-v4 Home Assistant integration
+# Ksenia Lares Old 1.2
 
-Custom integration for **Ksenia Lares < v4** panels (this house: `lares 128IP`) that expose an old HTTP XML web server, not a documented API.
+Home Assistant integration for pre-v4 Lares panels with a local HTTP XML
+interface. Tested on Lares 128IP and Home Assistant Container 2026.12.
+The integration handles digital outputs. It has no alarm or partition support.
 
-## What it does
+## Install
 
-- **Lights** (`light.*`) — every named digital output, including shutter pulse channels.
-- **Covers** (`cover.*`) — paired `TAPP SU` / `TAPP GIU` outputs as shutters (open / close / stop). Position is unknown; the panel does not report travel.
-- Alarm zones / partitions are **not** implemented (not installed on this system).
+Place the directory `custom_components/ha_ksenia_lares` under the Home Assistant
+configuration directory, restart HA and add Ksenia Lares Old. Configure the
+panel IP, port and local credentials through the integration form. The panel
+uses unencrypted HTTP. Keep access within a trusted LAN.
 
-Existing `light.tapp_su_*` / `light.tapp_giu_*` entities are kept so automations do not break. Prefer the new `cover.*` entities in the UI.
+## Output mapping
 
-## Requirements
+- Ordinary named outputs appear as on/off lights.
+- Matched TAPP SU and TAPP GIU pairs appear as shutter covers. Unpaired TAPP
+  channels and unused outputs are excluded. Open and close pulse one relay,
+  stop attempts to release both, including when the first release fails.
+- RISC. and RONZATORE outputs are switches disabled by default. Add any
+  other technical outputs by numeric index in the panel configuration below.
+- Diagnostics include connectivity, last successful poll, latency and error
+  counts since setup. The status poll interval is 30 seconds. Commands trigger
+  a debounced refresh. A command error does not trigger an automatic retry.
 
-- Home Assistant 2026.9+
-- Panel reachable over HTTP with Basic Auth
-- XML paths like `/xml/outputs/outputsDescription128IP.xml` and `/xml/outputs/outputsStatus128IP.xml`
+## Per-panel settings
 
-## Install / update (this home server)
+Use the config entry ID and the stable cover IDs shown by diagnostics.
+Here is an example for configuration.yaml. Use measured travel times only.
+Remove both times to disable timing. Omitted covers use the panel labels.
 
-The live custom component is a git clone:
-
-```bash
-git -C /home/aeon/docker/homeassistant/data/ha-ksenia-lares-old pull
-sudo docker restart homeassistant
+```yaml
+ha_ksenia_lares:
+  "YOUR_CONFIG_ENTRY_ID":
+    technical_outputs: [42]
+    shutters:
+      cover-20-21:
+        invert: true
+        up_seconds: 18.5
+        down_seconds: 17
+      cover-37-38:
+        invert: false
 ```
 
-## Development
+Check configuration and restart after changes. Inversion swaps which relay
+opens the cover and how active outputs are interpreted. If moving from a
+template that swaps open and close, apply the inversion exactly once.
 
-```bash
-python -m pytest tests -v
-```
+The panel has no position feedback. Without timing the state represents the
+last accepted command and no travel percentage is fabricated. A stop without
+a known position leaves the state unknown. With calibration, partial travel is
+estimated from elapsed time. The timer never sends commands. A detected
+external movement or loss of communication can invalidate the estimate.
+Short wall-switch pulses between polls can go undetected. Never use these
+states as proof of physical closure or a safety interlock.
 
-Tests parse in-memory XML fixtures and never contact the panel.
+After visual confirmation, call `ha_ksenia_lares.sync_position` on a stopped
+cover with `position` from 0 (closed) to 100 (open). This action changes only
+the estimate. HA restores the last stationary estimate after restart.
+
+## Upgrade from 1.1
+
+Check existing cards and scripts for direct relay references before upgrading.
+Replace raw shutter lights with covers and disable orphaned light entries.
+Keep only a single command path for each shutter. Review group and voice
+targets. Test one direction at a time with the shutter in sight.
+
+## Tests
+
+Run `python -m pytest -q` for parsing, pairing and motion tests. Run
+`PYTHONPATH=. python tests/ha_smoke.py` in the HA Python environment for
+entity and service tests. These tests use no panel credentials and send
+no physical commands.
