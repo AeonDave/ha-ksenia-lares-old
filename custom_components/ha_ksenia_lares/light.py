@@ -12,7 +12,7 @@ from homeassistant.helpers.entity import DeviceInfo
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
 
-from .const import OUTPUT_CONTROL, OUTPUT_ON
+from .const import OUTPUT_ON
 from .coordinator import LaresOutputsCoordinator
 from .outputs import OutputStatus, output_kind
 
@@ -83,7 +83,7 @@ class LaresOutput(CoordinatorEntity[LaresOutputsCoordinator], LightEntity):
         if not self.coordinator.last_update_success:
             return False
         row = self._row()
-        return bool(row and row.remote_control == OUTPUT_CONTROL)
+        return bool(row and row.controllable)
 
     async def async_turn_on(self, **kwargs: Any) -> None:
         await self.coordinator.set_output(self._pin, int(self._idx), True)

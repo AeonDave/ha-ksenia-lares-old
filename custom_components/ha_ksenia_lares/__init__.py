@@ -9,14 +9,15 @@ from typing import Any
 import voluptuous as vol
 from homeassistant import config_entries, core
 from homeassistant.const import Platform
-from homeassistant.exceptions import ConfigEntryNotReady
+from homeassistant.exceptions import ConfigEntryError, ConfigEntryNotReady
 from homeassistant.helpers import config_validation as cv
 from homeassistant.helpers import service
-from homeassistant.helpers.aiohttp_client import async_get_clientsession
+from homeassistant.helpers.aiohttp_client import async_create_clientsession
 
-from .base import LaresBase
+from .base import LaresBase, prevent_command_retry
 from .const import DOMAIN
 from .coordinator import LaresOutputsCoordinator
+from .outputs import pair_shutters
 
 _LOGGER = logging.getLogger(__name__)
 TRAVEL_TIME = vol.All(vol.Coerce(float), vol.Range(min=1, max=300))
@@ -59,7 +60,13 @@ async def async_setup_entry(
     hass: core.HomeAssistant, entry: config_entries.ConfigEntry
 ) -> bool:
     hass.data.setdefault(DOMAIN, {})
-    session = async_get_clientsession(hass)
+    if any(
+        e.entry_id != entry.entry_id
+        and e.state == config_entries.ConfigEntryState.LOADED
+        for e in hass.config_entries.async_entries(DOMAIN)
+    ):
+        raise ConfigEntryError("Only one Lares panel is supported")
+    session = async_create_clientsession(hass, middlewares=(prevent_command_retry,))
     client = LaresBase(entry.data, session)
 
     device_info = await client.device_info()
@@ -72,13 +79,24 @@ async def async_setup_entry(
     if not descriptions:
         raise ConfigEntryNotReady("Impossible to get Lares outputs descriptions")
 
+    settings_by_entry = hass.data[DOMAIN]
+    if settings_by_entry and entry.entry_id not in settings_by_entry:
+        raise ConfigEntryError("Lares YAML settings reference a different config entry")
+    settings = settings_by_entry.get(entry.entry_id, {})
+    pairs = {pair.unique_id for pair in pair_shutters(descriptions)}
+    if unknown := set(settings.get("shutters", {})) - pairs:
+        raise ConfigEntryError(
+            f"Unknown or ambiguous Lares shutter pairs: {sorted(unknown)}"
+        )
+
     if entry.unique_id:
         device_info["identifiers"] = {(DOMAIN, entry.unique_id)}
 
-    coordinator = LaresOutputsCoordinator(hass, client, device_info, entry)
+    coordinator = LaresOutputsCoordinator(
+        hass, client, device_info, entry, max(descriptions) + 1
+    )
     await coordinator.async_config_entry_first_refresh()
 
-    settings = hass.data[DOMAIN].get(entry.entry_id, {})
     entry.runtime_data = LaresRuntimeData(
         client=client,
         coordinator=coordinator,

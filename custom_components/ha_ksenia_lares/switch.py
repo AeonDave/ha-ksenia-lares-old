@@ -4,7 +4,7 @@ from homeassistant.components.switch import SwitchEntity
 from homeassistant.helpers.device_registry import DeviceInfo
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
 
-from .const import OUTPUT_CONTROL, OUTPUT_ON
+from .const import OUTPUT_ON
 from .outputs import output_kind
 
 
@@ -31,11 +31,11 @@ class TechnicalOutput(CoordinatorEntity, SwitchEntity):
 
     @property
     def available(self):
-        rows = self.coordinator.data
+        rows = self.coordinator.data or []
         return (
             super().available
             and self._index < len(rows)
-            and rows[self._index].remote_control == OUTPUT_CONTROL
+            and rows[self._index].controllable
         )
 
     @property

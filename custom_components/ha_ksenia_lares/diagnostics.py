@@ -9,16 +9,11 @@ from homeassistant.core import HomeAssistant
 
 from .outputs import pair_shutters
 
-_REDACT = {"password", "pintouse", "pin", "host", "username"}
-
 
 async def async_get_config_entry_diagnostics(
     hass: HomeAssistant, entry: ConfigEntry
 ) -> dict[str, Any]:
-    data = {
-        key: ("***" if key.lower() in _REDACT else value)
-        for key, value in entry.data.items()
-    }
+    data = {"entry_id": entry.entry_id}
     runtime = getattr(entry, "runtime_data", None)
     if runtime is None:
         return {"entry": data, "loaded": False}
@@ -33,7 +28,9 @@ async def async_get_config_entry_diagnostics(
             "sw_version": runtime.device_info.get("sw_version"),
             "lares_version": runtime.device_info.get("lares_version"),
         },
-        "last_success": runtime.coordinator.last_success,
+        "last_success": runtime.coordinator.last_success.isoformat()
+        if runtime.coordinator.last_success
+        else None,
         "round_trip_ms": runtime.coordinator.latency_ms,
         "poll_errors": runtime.coordinator.errors,
         "command_errors": runtime.coordinator.command_errors,
@@ -43,6 +40,7 @@ async def async_get_config_entry_diagnostics(
             {
                 "name": pair.name,
                 "unique_id": pair.unique_id,
+                "settings": runtime.shutters.get(pair.unique_id, {}),
                 "up": pair.up_id,
                 "down": pair.down_id,
             }

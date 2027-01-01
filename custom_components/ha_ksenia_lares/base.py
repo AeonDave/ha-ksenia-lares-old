@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import logging
 from typing import Any
+from urllib.parse import urlencode
 from xml.etree import ElementTree
 
 import aiohttp
@@ -23,6 +24,48 @@ _LOGGER = logging.getLogger(__name__)
 _HTTP_TIMEOUT = aiohttp.ClientTimeout(total=10)
 
 
+async def prevent_command_retry(request, handler):
+    """The panel uses a GET for a physical command. Do not replay a lost reply."""
+    try:
+        return await handler(request)
+    except (aiohttp.ClientOSError, aiohttp.ServerDisconnectedError):
+        if request.url.path == f"/xml/{GET_COMMAND}":
+            raise aiohttp.ClientError("Lares command response lost") from None
+        raise
+
+
+def _command_failed(root: ElementTree.Element) -> bool:
+    """Reject explicit failures without requiring a particular firmware's ACK."""
+    if root.tag.rsplit("}", 1)[-1].lower() not in {"cmd", "cmdok", "ok", "response"}:
+        return True
+    for node in root.iter():
+        tag = node.tag.rsplit("}", 1)[-1].lower()
+        text = (node.text or "").strip().lower()
+        if tag in {"html", "cmderror", "cmdko", "fault"}:
+            return True
+        if tag in {"error", "errorcode"} and text not in {"0", "false", "none", "ok"}:
+            return True
+        if tag in {
+            "status",
+            "result",
+            "success",
+            "cmd",
+            "cmdok",
+            "response",
+        } and text in {
+            "ko",
+            "error",
+            "failed",
+            "fail",
+            "failure",
+            "denied",
+            "false",
+            "unauthorized",
+        }:
+            return True
+    return False
+
+
 class LaresBase:
     """HTTP client for the Ksenia Lares < v4 XML web server."""
 
@@ -35,6 +78,7 @@ class LaresBase:
         self._host = f"{self._schema}{self._ip}:{self._port}"
         self._auth = aiohttp.BasicAuth(data["username"], data["password"])
         self._session = session
+        self.auth_failed = False
 
     async def general_info(self) -> dict[str, str] | None:
         root = await self.get(GENERAL_INFO)
@@ -72,7 +116,7 @@ class LaresBase:
 
     async def device_info(self) -> dict[str, Any] | None:
         general = await self.general_info()
-        if general is None:
+        if not general or not general["name"]:
             return None
         info: dict[str, Any] = {
             "identifiers": {(DOMAIN, general["id"])},
@@ -109,7 +153,7 @@ class LaresBase:
             return None
         try:
             descriptions = parse_outputs_description(xml)
-        except ElementTree.ParseError as err:
+        except (ElementTree.ParseError, LookupError, ValueError) as err:
             _LOGGER.error("Invalid outputs description XML: %s", err)
             return None
         if not descriptions:
@@ -125,7 +169,7 @@ class LaresBase:
             return None
         try:
             statuses = parse_outputs_status(xml)
-        except ElementTree.ParseError as err:
+        except (ElementTree.ParseError, LookupError, ValueError) as err:
             _LOGGER.error("Invalid outputs status XML: %s", err)
             return None
         if not statuses:
@@ -134,16 +178,12 @@ class LaresBase:
         return statuses
 
     async def command_output(self, pin: str, idx: str, value: str) -> bool:
-        path = (
-            f"{GET_COMMAND}?cmd=setOutput&pin={pin}&outputId={idx}&outputValue={value}"
+        query = urlencode(
+            {"cmd": "setOutput", "pin": pin, "outputId": idx, "outputValue": value}
         )
+        path = f"{GET_COMMAND}?{query}"
         response = await self.get(path)
-        if response is None or response.tag.lower() in {
-            "error",
-            "cmderror",
-            "cmdko",
-            "html",
-        }:
+        if response is None or _command_failed(response):
             _LOGGER.error("Output command failed for outputId=%s", idx)
             return False
         return True
@@ -154,12 +194,12 @@ class LaresBase:
             return None
         try:
             return ElementTree.fromstring(xml)
-        except ElementTree.ParseError as xml_err:
+        except (ElementTree.ParseError, LookupError, ValueError) as xml_err:
             _LOGGER.warning(
                 "Host %s path %s returned invalid XML: %s",
                 self._host,
                 path.split("?", 1)[0],
-                xml_err,
+                type(xml_err).__name__,
             )
             return None
 
@@ -169,11 +209,12 @@ class LaresBase:
         try:
             if self._session is None:
                 async with aiohttp.ClientSession(
-                    auth=self._auth, timeout=_HTTP_TIMEOUT
+                    timeout=_HTTP_TIMEOUT, middlewares=(prevent_command_retry,)
                 ) as session:
                     return await self._fetch(session, url, safe_path)
             return await self._fetch(self._session, url, safe_path)
         except aiohttp.ClientResponseError as cre:
+            self.auth_failed = cre.status in (401, 403)
             _LOGGER.warning(
                 "Host %s path %s responded with HTTP %s",
                 self._host,
@@ -187,12 +228,12 @@ class LaresBase:
                 safe_path,
                 type(conn_err).__name__,
             )
-        except ElementTree.ParseError as xml_err:
+        except (ElementTree.ParseError, LookupError, ValueError) as xml_err:
             _LOGGER.warning(
                 "Host %s path %s returned invalid XML: %s",
                 self._host,
                 safe_path,
-                xml_err,
+                type(xml_err).__name__,
             )
         return None
 

@@ -29,12 +29,16 @@ async def run():
     await async_setup(hass, cfg)
     assert hass.services.has_service(DOMAIN, "sync_position")
     info = {"identifiers": {(DOMAIN, "test")}, "name": "Lares"}
-    rows = [SimpleNamespace(status="OFF", remote_control="TRUE") for _ in range(40)]
+    rows = [
+        SimpleNamespace(status="OFF", remote_control="TRUE", controllable=True)
+        for _ in range(40)
+    ]
     co = SimpleNamespace(
         data=rows,
         send=AsyncMock(),
         async_request_refresh=AsyncMock(),
         last_update_success=True,
+        last_poll_start=float("inf"),
         hass=hass,
     )
     rt = SimpleNamespace(
@@ -61,6 +65,7 @@ async def run():
         )
         c.async_write_ha_state = Mock()
         co.send.reset_mock()
+        co.async_request_refresh.side_effect = c._handle_coordinator_update
         await c.async_sync_position(0)
         assert c.state == "closed" and c.current_cover_position == 0
         co.send.assert_not_awaited()
@@ -82,6 +87,22 @@ async def run():
         else:
             raise AssertionError("command error swallowed")
         co.send.side_effect = None
+    co.send.reset_mock()
+    # Start idle, then simulate an earlier read returning after a new command.
+    c = LaresShutter(co, {}, "dummy", ShutterPair("CAMERA", 38, 37), info)
+    c.async_write_ha_state = Mock()
+    co.async_request_refresh.side_effect = c._handle_coordinator_update
+    co.last_poll_start = 0
+    assert not c._awaiting_poll
+    results = await asyncio.gather(
+        c.async_open_cover(), c.async_close_cover(), return_exceptions=True
+    )
+    assert sum(isinstance(x, HomeAssistantError) for x in results) == 1
+    assert co.send.await_count == 1 and c._awaiting_poll
+    await c.async_stop_cover()
+    assert co.send.await_count == 2
+    co.last_poll_start = float("inf")
+    assert not c._awaiting_poll
     client = SimpleNamespace(command_output=AsyncMock(side_effect=[False, True]))
     mock = SimpleNamespace(
         _client=client, command_errors=0, async_update_listeners=Mock()

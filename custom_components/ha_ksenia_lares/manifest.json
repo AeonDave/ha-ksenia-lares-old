@@ -4,6 +4,7 @@
   "version": "1.2.0",
   "integration_type": "hub",
   "config_flow": true,
+  "single_config_entry": true,
   "documentation": "https://github.com/AeonDave/ha-ksenia-lares-old",
   "issue_tracker": "https://github.com/AeonDave/ha-ksenia-lares-old/issues",
   "dependencies": [],

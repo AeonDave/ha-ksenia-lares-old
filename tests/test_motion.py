@@ -46,3 +46,14 @@ def test_no_relay_in_lights_including_orphan():
     ):
         assert output_kind(name) != "light"
     assert output_kind("LUCE SCALA") == "light"
+
+
+def test_display_never_reports_a_limit_in_advance():
+    t = Travel(20, 20, 0)
+    t.start(True, 0)
+    assert t.percent(19.99) == 99
+    t.stop(19.99)
+    assert t.percent(21) == 99
+    t.start(False, 30)
+    assert t.percent(49.98) == 1
+    assert t.percent(51) == 0

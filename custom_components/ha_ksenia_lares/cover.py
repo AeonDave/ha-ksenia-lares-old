@@ -22,7 +22,7 @@ from homeassistant.helpers.event import async_track_time_interval
 from homeassistant.helpers.restore_state import RestoreEntity
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
 
-from .const import OUTPUT_CONTROL, OUTPUT_OFF_VALUE, OUTPUT_ON, OUTPUT_ON_VALUE
+from .const import OUTPUT_OFF_VALUE, OUTPUT_ON, OUTPUT_ON_VALUE
 from .coordinator import LaresOutputsCoordinator
 from .motion import Travel
 from .outputs import OutputStatus, ShutterPair, pair_shutters
@@ -76,6 +76,7 @@ class LaresShutter(
         )
         self._cancel_tick = None
         self._lock = asyncio.Lock()
+        self._sent_at = 0.0
         self._pin = pin
         self._pair = pair
         self._attr_name = pair.name.title()
@@ -98,12 +99,7 @@ class LaresShutter(
     def _both_remote(self) -> bool:
         up = self._row(self._pair.up_id)
         down = self._row(self._pair.down_id)
-        return bool(
-            up
-            and down
-            and up.remote_control == OUTPUT_CONTROL
-            and down.remote_control == OUTPUT_CONTROL
-        )
+        return bool(up and down and up.controllable and down.controllable)
 
     @property
     def available(self) -> bool:
@@ -114,7 +110,14 @@ class LaresShutter(
     async def async_added_to_hass(self):
         await super().async_added_to_hass()
         previous = await self.async_get_last_state()
-        if previous and previous.state in ("open", "closed"):
+        if (
+            previous
+            and previous.state in ("open", "closed")
+            and self.available
+            and not self._active(True)
+            and not self._active(False)
+            and previous.attributes.get("inverted") == self._invert
+        ):
             position = previous.attributes.get("current_position")
             if isinstance(position, (int, float)) and 0 <= position <= 100:
                 self._travel.position = position
@@ -141,10 +144,7 @@ class LaresShutter(
 
     @property
     def current_cover_position(self) -> int | None:
-        p = self._travel.estimate(monotonic())
-        if p is None:
-            return None
-        return max(1, round(p)) if p > 0 else 0
+        return self._travel.percent(monotonic())
 
     @property
     def is_closed(self) -> bool | None:
@@ -176,6 +176,11 @@ class LaresShutter(
 
     @callback
     def _handle_coordinator_update(self):
+        if self._lock.locked() or (
+            self.coordinator.last_update_success and self._awaiting_poll
+        ):
+            # A request already in flight before the last command can return stale rows.
+            return
         # A wall switch can move the blind without a Home Assistant command.
         if (
             not self.available
@@ -195,15 +200,28 @@ class LaresShutter(
             self._last_request = None
         super()._handle_coordinator_update()
 
+    @property
+    def _awaiting_poll(self) -> bool:
+        return self.coordinator.last_poll_start < self._sent_at
+
     async def async_sync_position(self, position: int) -> None:
         """Synchronize a known physical position without sending a command."""
-        if self._lock.locked() or self.is_opening or self.is_closing:
+        if (
+            not self.available
+            or self._awaiting_poll
+            or self._lock.locked()
+            or self.is_opening
+            or self.is_closing
+        ):
             raise HomeAssistantError("Wait until the shutter has stopped")
         self._last_request = None
         self._travel.position = position
         self.async_write_ha_state()
 
     async def _command(self, opening: bool | None) -> None:
+        # Do not queue new pulses behind a pending command. Stop remains available.
+        if opening is not None and (self._lock.locked() or self._awaiting_poll):
+            raise HomeAssistantError("Wait for a fresh Lares status or press stop")
         async with self._lock:
             if opening is None:
                 commands = [
@@ -211,6 +229,12 @@ class LaresShutter(
                     (self._pair.down_id, OUTPUT_OFF_VALUE),
                 ]
             else:
+                if not self.available:
+                    raise HomeAssistantError("Shutter is unavailable")
+                if self.is_opening or self.is_closing:
+                    raise HomeAssistantError(
+                        "Stop the shutter before requesting movement"
+                    )
                 commands = [(self._output(opening), OUTPUT_ON_VALUE)]
             self._cancel_timer()
             self._last_request = None
@@ -220,6 +244,8 @@ class LaresShutter(
                 self._travel.invalidate()
                 self.async_write_ha_state()
                 raise
+            finally:
+                self._sent_at = monotonic()
             if opening is None:
                 self._travel.stop(monotonic())
             else:

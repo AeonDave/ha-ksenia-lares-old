@@ -38,6 +38,15 @@ class Travel:
         self.position = self.estimate(now)
         self.direction = 0
 
+    def percent(self, now: float) -> int | None:
+        value = self.estimate(now)
+        if value is None:
+            return None
+        if value in (0, 100):
+            return int(value)
+        rounded = ceil(value) if self.direction < 0 else floor(value)
+        return min(99, max(1, rounded))
+
     def tick(self, now: float) -> int | None:
         value = self.estimate(now)
         if value is None:
@@ -46,7 +55,7 @@ class Travel:
             value == 0 and self.direction == -1
         ):
             self.stop(now)
-        return ceil(value) if self.direction == -1 else floor(value)
+        return self.percent(now)
 
     def invalidate(self) -> None:
         self.position = None

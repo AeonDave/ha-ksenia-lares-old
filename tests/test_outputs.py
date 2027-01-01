@@ -2,6 +2,7 @@
 
 These tests use in-memory fixtures and never contact the panel.
 """
+
 from conftest import load_module
 
 outputs = load_module("outputs")
@@ -108,3 +109,24 @@ def test_live_panel_shutter_names_pair_seven_covers():
     assert pairs["CAMERA"].down_id == 37
     assert pairs["CAMERA"].unique_id == "cover-37-38"
     assert pairs["INGRESSO"].unique_id == "cover-20-21"
+
+
+def test_ambiguous_pairs_are_skipped_even_with_case_changes():
+    names = {
+        1: "TAPP SU SALA",
+        2: "TAPP GIU sala",
+        3: "TAPP SU Sala",
+        4: "TAPP SU camera",
+        5: "TAPP GIU CAMERA",
+    }
+    assert [(p.up_id, p.down_id) for p in pair_shutters(names)] == [(4, 5)]
+
+
+def test_not_used_is_never_controllable():
+    row = outputs.OutputStatus("OFF", "NOT_USED", "0", "TRUE", "TRUE")
+    assert not row.controllable
+
+
+def test_technical_labels_never_become_lights():
+    for label in ["TAPP", "TAPP.SU SALA", "TAPP_SU_SALA", "RONZATORE", "RISC"]:
+        assert outputs.output_kind(label) != "light"

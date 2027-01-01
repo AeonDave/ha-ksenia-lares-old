@@ -1,11 +1,14 @@
 """Load HA-free parser modules without importing the integration package."""
+
 from __future__ import annotations
 
 import importlib.util
 import sys
 from pathlib import Path
 
-_COMPONENT = Path(__file__).resolve().parents[1] / "custom_components" / "ha_ksenia_lares"
+_COMPONENT = (
+    Path(__file__).resolve().parents[1] / "custom_components" / "ha_ksenia_lares"
+)
 
 
 def load_module(name: str):

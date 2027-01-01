@@ -6,6 +6,7 @@ Kept free of Home Assistant imports so unit tests can run without HA.
 from __future__ import annotations
 
 import re
+from collections import defaultdict
 from dataclasses import dataclass
 from xml.etree import ElementTree
 
@@ -22,6 +23,14 @@ class OutputStatus:
     value: str
     no_pin: str
     remote_control: str
+
+    @property
+    def controllable(self) -> bool:
+        return (
+            self.remote_control == "TRUE"
+            and self.type == "DIGITAL"
+            and self.status in {"ON", "OFF"}
+        )
 
 
 @dataclass(frozen=True)
@@ -64,26 +73,21 @@ def parse_outputs_status(xml: bytes) -> list[OutputStatus]:
 
 def pair_shutters(descriptions: dict[int, str]) -> list[ShutterPair]:
     """Pair TAPP SU / TAPP GIU outputs that share the same room name."""
-    ups: dict[str, int] = {}
-    downs: dict[str, int] = {}
-    for index, raw_name in descriptions.items():
-        parsed = _parse_shutter_name(raw_name)
-        if parsed is None:
+    rooms = defaultdict(list)
+    for index, name in descriptions.items():
+        parsed = _parse_shutter_name(name)
+        if parsed is not None:
+            direction, room = parsed
+            rooms[room.casefold()].append((direction, room, index))
+
+    pairs = []
+    for _, entries in sorted(rooms.items()):
+        # Ambiguous labels must never cause channels on different motors to be paired.
+        if len(entries) != 2 or entries[0][0] == entries[1][0]:
             continue
-        direction, room = parsed
-        if direction == "SU":
-            ups[room] = index
-        else:
-            downs[room] = index
-
-    pairs: list[ShutterPair] = []
-    for room in sorted(set(ups) & set(downs)):
-        pairs.append(ShutterPair(name=room, up_id=ups[room], down_id=downs[room]))
+        channels = {direction: index for direction, _, index in entries}
+        pairs.append(ShutterPair(entries[0][1], channels["SU"], channels["GIU"]))
     return pairs
-
-
-def is_shutter_output_name(name: str) -> bool:
-    return _parse_shutter_name(name) is not None
 
 
 def _parse_shutter_name(name: str) -> tuple[str, str] | None:
@@ -105,8 +109,12 @@ def _child_text(node: ElementTree.Element, tag: str) -> str:
 def output_kind(name: str) -> str:
     """Never expose a motor winding or a technical relay as a light."""
     label = " ".join(name.upper().split())
-    if not label or label in {"NOT USED", "NON USATO"} or label.startswith("TAPP "):
+    if (
+        not label
+        or label in {"NOT USED", "NON USATO"}
+        or re.match(r"^TAPP(?:$|[ ._/-])", label)
+    ):
         return "skip"
-    if label.startswith(("RISC.", "RISC ", "RONZATORE ")):
+    if re.match(r"^(RISC|RONZATORE)(?:$|[ ._/-])", label):
         return "technical"
     return "light"

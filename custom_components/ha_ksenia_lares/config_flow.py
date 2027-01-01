@@ -3,6 +3,12 @@ import logging
 import voluptuous as vol
 from homeassistant import exceptions
 from homeassistant.config_entries import ConfigFlow
+from homeassistant.helpers import config_validation as cv
+from homeassistant.helpers.selector import (
+    TextSelector,
+    TextSelectorConfig,
+    TextSelectorType,
+)
 
 from .base import LaresBase
 from .const import DOMAIN
@@ -10,15 +16,24 @@ from .const import DOMAIN
 _LOGGER = logging.getLogger(__name__)
 
 STEP_USER_DATA_SCHEMA = vol.Schema(
-    {"host": str, "port": int, "username": str, "password": str}
+    {
+        vol.Required("host"): vol.All(str, str.strip, vol.Length(min=1)),
+        vol.Required("port", default=80): cv.port,
+        vol.Required("username"): str,
+        vol.Required("password"): TextSelector(
+            TextSelectorConfig(type=TextSelectorType.PASSWORD)
+        ),
+    }
 )
 
 
 async def validate_input(data):
     client = LaresBase(data)
     info = await client.general_info()
-    if info is None:
+    if client.auth_failed:
         raise InvalidAuth
+    if not info or not info["name"]:
+        raise CannotConnect
     return {"title": info["name"], "id": info["id"]}
 
 
@@ -27,6 +42,8 @@ class KseniaConfigFlow(ConfigFlow, domain=DOMAIN):
 
     async def async_step_user(self, user_input=None):
 
+        if self._async_current_entries():
+            return self.async_abort(reason="already_configured")
         if user_input is None:
             return self.async_show_form(
                 step_id="user", data_schema=STEP_USER_DATA_SCHEMA

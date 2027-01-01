@@ -31,6 +31,7 @@ class LaresOutputsCoordinator(DataUpdateCoordinator[list[OutputStatus]]):
         client: LaresBase,
         device_info: dict[str, str],
         config_entry,
+        minimum_outputs: int,
     ) -> None:
         super().__init__(
             hass,
@@ -46,10 +47,21 @@ class LaresOutputsCoordinator(DataUpdateCoordinator[list[OutputStatus]]):
         self.latency_ms: int | None = None
         self.errors = 0
         self.command_errors = 0
+        self.last_poll_start = 0.0
+        self._minimum_outputs = minimum_outputs
         self._client = client
         self._device_info = device_info
 
     async def set_output(self, pin: str, index: int, on: bool) -> None:
+        rows = self.data or []
+        if (
+            not self.last_update_success
+            or not 0 <= index < len(rows)
+            or not rows[index].controllable
+        ):
+            raise HomeAssistantError(
+                f"Output {index} is not available for remote control"
+            )
         await self.send(pin, (index, OUTPUT_ON_VALUE if on else OUTPUT_OFF_VALUE))
         await asyncio.sleep(0.35)
         await self.async_request_refresh()
@@ -60,7 +72,7 @@ class LaresOutputsCoordinator(DataUpdateCoordinator[list[OutputStatus]]):
         for output, value in commands:
             try:
                 ok = await self._client.command_output(pin, str(output), value)
-            except (TimeoutError, OSError):
+            except (OSError, ValueError, LookupError):
                 ok = False
             if not ok:
                 failed.append(output)
@@ -77,9 +89,10 @@ class LaresOutputsCoordinator(DataUpdateCoordinator[list[OutputStatus]]):
         except (TimeoutError, OSError) as err:
             self.errors += 1
             raise UpdateFailed("Lares connection failed") from err
-        if not data:
+        if not data or len(data) < self._minimum_outputs:
             self.errors += 1
-            raise UpdateFailed("No output status received from Lares")
+            raise UpdateFailed("Missing or truncated output status from Lares")
+        self.last_poll_start = start
         self.last_success = datetime.now(UTC)
         self.latency_ms = round((monotonic() - start) * 1000)
         return data
